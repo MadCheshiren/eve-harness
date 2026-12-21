@@ -117,6 +117,26 @@ class LocalMemoryStore:
                 reason TEXT NOT NULL,
                 created_ts REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS claims (
+                task_id TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                attribute TEXT NOT NULL,
+                value TEXT NOT NULL,
+                unit_or_date TEXT NOT NULL DEFAULT '',
+                source_ref TEXT NOT NULL DEFAULT '',
+                stance TEXT NOT NULL DEFAULT 'assert',
+                created_ts REAL NOT NULL,
+                PRIMARY KEY (task_id, entity_key, attribute, value, source_ref)
+            );
+            CREATE INDEX IF NOT EXISTS idx_claims_task_ea ON claims(task_id, entity_key, attribute);
+            CREATE TABLE IF NOT EXISTS dead_ends (
+                scope TEXT NOT NULL,
+                strategy_hash TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                score REAL NOT NULL,
+                updated_ts REAL NOT NULL,
+                PRIMARY KEY (scope, strategy_hash)
+            );
             """
         )
         self.conn.commit()
@@ -252,6 +272,176 @@ class LocalMemoryStore:
                     conflicts += 1
         self.conn.commit()
         return {"applied": applied, "conflicts": conflicts, "skipped": skipped, "blocked": blocked}
+
+    # ------------------------------------------------------------------
+    # Typed Claim-Pair SQLite Contradiction Detector (arXiv:2611.22245)
+    # ------------------------------------------------------------------
+    def record_claims(self, task_id: str, claims: list[dict[str, Any]]) -> dict[str, int]:
+        """Stores compact typed claims for a shard task while blocking raw secrets."""
+        inserted, blocked, skipped = 0, 0, 0
+        now = time.time()
+        for c in claims:
+            ek = str(c.get("entity_key", "")).strip().lower()
+            attr = str(c.get("attribute", "")).strip().lower()
+            val = str(c.get("value", "")).strip()
+            unit = str(c.get("unit_or_date", "")).strip()
+            src = str(c.get("source_ref", "")).strip()
+            stance = str(c.get("stance", "assert")).strip().lower() or "assert"
+            if not (ek and attr and val):
+                skipped += 1
+                continue
+            if detect_secret(f"{ek} {attr} {val} {unit} {src}") is not None:
+                blocked += 1
+                continue
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO claims(task_id, entity_key, attribute, value, unit_or_date, source_ref, stance, created_ts)
+                VALUES(?,?,?,?,?,?,?,?)
+                """,
+                (task_id, ek, attr, val, unit, src, stance, now),
+            )
+            inserted += 1
+        self.conn.commit()
+        return {"inserted": inserted, "blocked": blocked, "skipped": skipped}
+
+    def detect_claim_conflicts(self, task_id: str) -> dict[str, Any]:
+        """Deterministically isolates conflicting (entity_key, attribute) claim pairs in SQLite (0 ms)."""
+        conflict_keys = set(
+            self.conn.execute(
+                """
+                SELECT entity_key, attribute
+                FROM claims
+                WHERE task_id = ?
+                GROUP BY entity_key, attribute
+                HAVING COUNT(DISTINCT value) > 1
+                ORDER BY entity_key, attribute
+                """,
+                (task_id,),
+            ).fetchall()
+        )
+        rows = self.conn.execute(
+            """
+            SELECT entity_key, attribute, value, unit_or_date, source_ref, stance
+            FROM claims
+            WHERE task_id = ?
+            ORDER BY entity_key, attribute, value, source_ref
+            """,
+            (task_id,),
+        ).fetchall()
+
+        grouped: dict[tuple[str, str], list[dict[str, str]]] = {}
+        for ek, attr, val, unit, src, stance in rows:
+            grouped.setdefault((ek, attr), []).append(
+                {"value": val, "unit_or_date": unit, "source_ref": src, "stance": stance}
+            )
+
+        conflicts = []
+        clean_facts = []
+        for (ek, attr), entries in grouped.items():
+            if (ek, attr) in conflict_keys:
+                conflicts.append({"entity_key": ek, "attribute": attr, "claims": entries})
+            else:
+                first = entries[0]
+                clean_facts.append(
+                    {
+                        "entity_key": ek,
+                        "attribute": attr,
+                        "value": first["value"],
+                        "unit_or_date": first["unit_or_date"],
+                        "sources": [e["source_ref"] for e in entries if e["source_ref"]],
+                    }
+                )
+        return {
+            "task_id": task_id,
+            "total_claims": len(rows),
+            "conflicts": conflicts,
+            "clean_facts": clean_facts,
+        }
+
+    def clear_task_claims(self, task_id: str) -> None:
+        self.conn.execute("DELETE FROM claims WHERE task_id = ?", (task_id,))
+        self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # TMAS Shared Dead-End Strategy Table (< 1 KB sync across peers)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def strategy_hash(strategy: str) -> str:
+        norm = " ".join(strategy.strip().lower().split())
+        return sha256_hex(norm.encode("utf-8"))[:12]
+
+    def record_dead_end(self, scope: str, strategy: str, score: float, reason: str = "") -> tuple[bool, str]:
+        """Records a failed strategy hash + compact summary (< 80 chars) to prevent repeat search."""
+        raw_text = f"{strategy} {reason}".strip()
+        sec = detect_secret(raw_text)
+        if sec is not None:
+            return False, f"secret_blocked:{sec}"
+        sh = self.strategy_hash(strategy)
+        summary = strategy.strip()[:48]
+        if reason:
+            summary = f"{summary} ({reason.strip()[:26]})"
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT INTO dead_ends(scope, strategy_hash, summary, score, updated_ts)
+            VALUES(?,?,?,?,?)
+            ON CONFLICT(scope, strategy_hash) DO UPDATE SET
+                summary=excluded.summary,
+                score=MIN(dead_ends.score, excluded.score),
+                updated_ts=MAX(dead_ends.updated_ts, excluded.updated_ts)
+            """,
+            (scope, sh, summary[:80], float(score), now),
+        )
+        self.conn.commit()
+        return True, sh
+
+    def has_dead_end(self, scope: str, strategy: str) -> bool:
+        sh = self.strategy_hash(strategy)
+        r = self.conn.execute(
+            "SELECT 1 FROM dead_ends WHERE scope=? AND strategy_hash=?",
+            (scope, sh),
+        ).fetchone()
+        return r is not None
+
+    def list_dead_ends(self, scope: str, limit: int = 8) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT strategy_hash, summary, score, updated_ts FROM dead_ends WHERE scope=? ORDER BY updated_ts DESC LIMIT ?",
+            (scope, int(limit)),
+        ).fetchall()
+        return [
+            {"strategy_hash": r[0], "summary": r[1], "score": r[2], "updated_ts": r[3]}
+            for r in rows
+        ]
+
+    def export_dead_ends_delta(self, since_ts: float = 0.0, limit: int = 24) -> list[list[Any]]:
+        """Positional compact tuples keeping cross-peer dead-end sync strictly under 1 KB."""
+        rows = self.conn.execute(
+            "SELECT scope, strategy_hash, summary, score, updated_ts FROM dead_ends WHERE updated_ts > ? ORDER BY updated_ts DESC LIMIT ?",
+            (float(since_ts), int(limit)),
+        ).fetchall()
+        return [[r[0], r[1], r[2], round(float(r[3]), 4), int(r[4])] for r in rows]
+
+    def apply_dead_ends_delta(self, rows: list[list[Any]]) -> dict[str, int]:
+        applied, blocked = 0, 0
+        for row in rows:
+            scope, sh, summary, score, ts = row
+            if detect_secret(str(summary)) is not None:
+                blocked += 1
+                continue
+            self.conn.execute(
+                """
+                INSERT INTO dead_ends(scope, strategy_hash, summary, score, updated_ts)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(scope, strategy_hash) DO UPDATE SET
+                    summary=excluded.summary,
+                    score=MIN(dead_ends.score, excluded.score),
+                    updated_ts=MAX(dead_ends.updated_ts, excluded.updated_ts)
+                """,
+                (str(scope), str(sh)[:16], str(summary)[:80], float(score), float(ts)),
+            )
+            applied += 1
+        self.conn.commit()
+        return {"applied": applied, "blocked": blocked}
 
 
 # ---------------------------------------------------------------------------

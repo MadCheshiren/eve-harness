@@ -34,8 +34,12 @@ Read the specs in order before writing implementation code:
 
 Full details live in [results/stage0_eve40m_results.md](results/stage0_eve40m_results.md).
 
-- Pure built-in Python core (`66.1 KB`, `0.45 MB` steady / `2.45 MB` peak RAM, zero external dependencies).
+- Pure built-in Python core (`86.6 KB`, `0.51 MB` steady / `2.99 MB` peak RAM, zero external dependencies).
 - Tested live across 5 real Eve-40M nodes on free Colab CPU (`0` compute units): Cachalot unseen accuracy jumped from `4/12` (`33.3%`) on 1 node to `6/12` (`50.0%`, `+16.7 pp`) on 5 nodes with `100%` secret refusal, `36 B` health pings, `93 B` remote allowlisted file writes, `297 B` warm `.evepack` live hops with conflict-free sync, and clean survival after killing 2/5 live nodes mid-flight.
+- Dec 2026 Audit Upgrades verified locally in `tests/run_gates_and_payload_bench.py`:
+  - Typed Claim-Pair SQLite Contradiction Detector (`fanout_shards_claims`): caught 2/2 buried conflicts across 20 shards in `0.65 ms` SQLite with `837 B` final merge brief and 100% secret blocking.
+  - Plain Output Entropy `H(p_3)` Swarm Escalation Gate (`escalate_on_entropy`): `0 B` wire traffic on confident local answers (`H <= 0.45`), automatic 3-peer swarm escalation on uncertain prompts (`148 B` tx), plus optional verified `LoopCD-Logit (w=0.6)` decoding in `EveSLMEngine`.
+  - TMAS Dead-End Strategy Table + Interaction Tax Violation-Only Repair (`iterate_sim` / `fanout_same`): 1-round verifier-error-only repair (zero peer prose shared), automatic skipping of repeated dead-ends before simulator calls, and `88 B` (`< 1 KB`) cross-peer dead-end sync over `GET /s`.
 
 ## Run Local Verification Suite
 

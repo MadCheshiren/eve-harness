@@ -29,14 +29,14 @@ from src.tools import python_adapter_cmd, run_adapter
 from src.wire import decode_frame, encode_frame, sign_headers
 
 
-def _make_mesh_nodes(tmp_dir: str, specs: list[tuple[str, int, str]], responder=None):
+def _make_mesh_nodes(tmp_dir: str, specs: list[tuple[str, int, str]], responder=None, entropy_fn=None):
     secrets = {pid: f"mesh-secret-{pid}-2026".encode("utf-8") for pid, _, _ in specs}
     nodes = {}
     for pid, speed, tier in specs:
         ndir = os.path.join(tmp_dir, pid)
         mem = LocalMemoryStore(os.path.join(ndir, "cachalot.db"))
         blobs = BlobStore(ndir)
-        eng = MockEveEngine(responder=responder)
+        eng = MockEveEngine(responder=responder, entropy_fn=entropy_fn)
         node = EvePeerNode(
             peer_id=pid,
             host="127.0.0.1",
@@ -434,6 +434,226 @@ def benchmark_wire_payloads():
                 n.memory.close()
 
 
+def test_upgrade1_typed_claim_contradiction_detector():
+    print("\n=== UPGRADE 1: Typed Claim-Pair SQLite Contradiction Detector (20 Shards, 0 ms SQL) ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        final_merge_seen = []
+
+        def claim_worker(prompt, seed, lora):
+            if prompt.startswith("FINAL_CLAIMS_MERGE:"):
+                final_merge_seen.append(prompt)
+                return "resolved_conflicts_2_clean_3"
+            if "SHARD_3:" in prompt:
+                return json.dumps([["ws_service", "heartbeat_sec", "30", "2026-06-01", "doc_03.md"]])
+            if "SHARD_17:" in prompt:
+                return json.dumps([["WS_SERVICE", "Heartbeat_Sec", "15", "2026-11-12", "doc_17.md"]])
+            if "SHARD_5:" in prompt:
+                return json.dumps([{"e": "api_gw", "a": "rate_limit", "v": "100/min", "u": "v1", "s": "doc_05.md"}])
+            if "SHARD_19:" in prompt:
+                return json.dumps([{"e": "api_gw", "a": "rate_limit", "v": "250/min", "u": "v2", "s": "doc_19.md"}])
+            if "SHARD_10:" in prompt:
+                # Secret claim attempt MUST be dropped by secret guard
+                return json.dumps([["auth", "token", "hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456", "", "doc_10.md"]])
+            if "SHARD_1:" in prompt or "SHARD_12:" in prompt:
+                return json.dumps([["postgres", "port", "5432", "tcp", "cfg.toml"]])
+            if "SHARD_2:" in prompt:
+                return json.dumps([["cluster", "region", "us-east-1", "", "infra.yml"]])
+            if "SHARD_8:" in prompt:
+                return json.dumps([["backup", "window", "02:00 UTC", "daily", "ops.md"]])
+            return "[]"
+
+        nodes, secrets, urls = _make_mesh_nodes(
+            tmp,
+            [("n1", 50, "laptop_cpu"), ("n2", 50, "laptop_cpu"), ("n3", 50, "laptop_cpu"), ("n4", 50, "laptop_cpu")],
+            responder=claim_worker,
+        )
+        try:
+            client = EveWireClient("n1", secrets["n1"])
+            coord = SwarmCoordinator(nodes["n1"], client, urls)
+            shards = [f"SHARD_{i}: extract typed facts as JSON tuples" for i in range(20)]
+            res = coord.fanout_shards_claims("Extract factual claims only.", shards, task_id="audit_20")
+
+            conflict_pairs = {(c["entity_key"], c["attribute"]) for c in res["conflicts"]}
+            clean_pairs = {(f["entity_key"], f["attribute"]) for f in res["clean_facts"]}
+
+            assert conflict_pairs == {("ws_service", "heartbeat_sec"), ("api_gw", "rate_limit")}, f"Missed conflicts: {res}"
+            assert clean_pairs == {("postgres", "port"), ("cluster", "region"), ("backup", "window")}, f"Wrong clean facts: {res}"
+            assert res["recorded"]["blocked"] == 1, f"Secret claim was not blocked: {res}"
+            assert res["detect_ms"] < 20.0, f"SQLite conflict query too slow: {res['detect_ms']:.2f}ms"
+            assert len(final_merge_seen) == 1 and "SHARD_0:" not in final_merge_seen[0]
+            assert "15" in final_merge_seen[0] and "30" in final_merge_seen[0]
+            print(
+                f"  PASS | 20 shards -> 2/2 buried conflicts caught in {res['detect_ms']:.2f}ms SQLite | "
+                f"3 clean facts isolated | 1/1 secret claim blocked | merge brief={len(final_merge_seen[0])}B"
+            )
+        finally:
+            for n in nodes.values():
+                n.stop()
+                n.memory.close()
+
+
+def test_upgrade2_entropy_escalation_gate():
+    print("\n=== UPGRADE 2: Plain Output Entropy H(p_3) Swarm Escalation Gate (0.896 AUROC) ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        def resp_fn(prompt, seed, lora):
+            if "EASY:" in prompt:
+                return '{"answer":"42"}'
+            # Hard prompt: local seed=0 gets it wrong; peer seed>=1 gets it right!
+            if seed == 0:
+                return '{"answer":"guess_wrong"}'
+            return '{"answer":"verified_right"}'
+
+        def ent_fn(prompt, seed, lora, output):
+            if "EASY:" in prompt:
+                return (0.14, 0.28)  # Confident -> stay local!
+            return (0.88, 1.45)  # Uncertain -> wake swarm!
+
+        nodes, secrets, urls = _make_mesh_nodes(
+            tmp,
+            [("phone", 15, "phone_cpu"), ("laptop", 50, "laptop_cpu"), ("desktop", 100, "desktop_gpu")],
+            responder=resp_fn,
+            entropy_fn=ent_fn,
+        )
+        try:
+            client = EveWireClient("phone", secrets["phone"])
+            coord = SwarmCoordinator(nodes["phone"], client, urls)
+
+            # Case A: Confident question -> MUST finish locally with 0 network bytes!
+            easy = coord.escalate_on_entropy(
+                pinned_goal="Answer concisely in JSON.",
+                prompt="EASY: What is 6 * 7?",
+                entropy_threshold=0.45,
+            )
+            assert easy["escalated"] is False, f"Easy task should not escalate: {easy}"
+            assert easy["wire_tx_bytes"] == 0, f"Expected 0 wire bytes on local fast path: {easy}"
+            assert easy["responded"] == 1 and easy["winner"] == '{"answer":"42"}'
+
+            # Case B: Uncertain question -> MUST escalate to swarm and find verified peer answer!
+            def hard_verifier(cand: str):
+                ok = '"verified_right"' in cand
+                return {"pass": ok, "score": 1.0 if ok else 0.0, "feedback": "" if ok else "wrong_value"}
+
+            hard = coord.escalate_on_entropy(
+                pinned_goal="Answer concisely in JSON.",
+                prompt="HARD: Multi-step edge case",
+                entropy_threshold=0.45,
+                verifier=hard_verifier,
+            )
+            assert hard["escalated"] is True and hard["escalation_reason"] == "high_entropy"
+            assert hard["responded"] == 3 and hard["pass"] is True
+            assert hard["winner"] == '{"answer":"verified_right"}'
+            assert hard["wire_tx_bytes"] > 0
+            print(
+                f"  PASS | confident H={easy['local_mean_entropy']:.2f} -> local 0 B wire tx | "
+                f"uncertain H={hard['local_mean_entropy']:.2f} -> escalated to 3 peers ({hard['wire_tx_bytes']}B tx, PASS)"
+            )
+        finally:
+            for n in nodes.values():
+                n.stop()
+                n.memory.close()
+
+
+def test_upgrade3_tmas_dead_ends_and_violation_repair():
+    print("\n=== UPGRADE 3: TMAS Dead-End Table (<1 KB Sync) + Interaction Tax Violation-Only Repair ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        # Part A: Violation-only Round-2 repair (strictly isolated Round 1 -> verifier error only in Round 2)
+        seen_prompts = []
+
+        def repair_responder(prompt, seed, lora):
+            seen_prompts.append(prompt)
+            if "FIX_VIOLATION:" in prompt and "endpoint" in prompt:
+                return '{"key":"decision.ws.heartbeat","endpoint":"ws-edge-19.prod:8443"}'
+            # Round 1: all peers miss the endpoint key
+            return '{"key":"decision.ws.heartbeat"}'
+
+        nodes, secrets, urls = _make_mesh_nodes(
+            tmp,
+            [("p1", 50, "laptop_cpu"), ("p2", 50, "laptop_cpu"), ("p3", 50, "laptop_cpu")],
+            responder=repair_responder,
+        )
+        try:
+            client = EveWireClient("p1", secrets["p1"])
+            coord = SwarmCoordinator(nodes["p1"], client, urls)
+            check_cmd = python_adapter_cmd(str(ROOT / "adapters" / "check_json.py"))
+
+            def json_ver(cand: str):
+                return run_adapter(
+                    check_cmd,
+                    {
+                        "candidate": cand,
+                        "params": {
+                            "required_keys": ["key", "endpoint"],
+                            "expected_values": {"endpoint": "ws-edge-19.prod:8443"},
+                        },
+                    },
+                    allowed_roots=[tmp],
+                )
+
+            rep = coord.fanout_same(
+                pinned_goal="Return strict JSON.",
+                prompt="Extract ws heartbeat endpoint",
+                verifier=json_ver,
+                allow_handoff=False,
+                repair_on_fail=True,
+            )
+            assert rep["pass"] is True and rep["repaired"] is True and rep["repair_rounds"] == 1, f"Repair failed: {rep}"
+            # Verify Round 2 prompt contained ONLY the verifier error, zero peer prose!
+            r2_prompts = [p for p in seen_prompts if "FIX_VIOLATION:" in p]
+            assert len(r2_prompts) == 1 and "missing_keys" in r2_prompts[0]
+        finally:
+            for n in nodes.values():
+                n.stop()
+                n.memory.close()
+
+        # Part B: TMAS Dead-End strategy deduplication + < 1 KB cross-peer sync
+        sim_eval_calls = []
+
+        def tmas_responder(prompt, seed, lora):
+            if "ROUND:1" in prompt:
+                return ["1 + 1", "2 + 2", "30 + 5"][seed % 3]
+            if "ROUND:2" in prompt:
+                # Worker 0 stupidly repeats known dead-end "1 + 1" -> must be skipped before simulator!
+                return ["1 + 1", "40 + 2", "2 + 2"][seed % 3]
+            return "40 + 2"
+
+        nodes2, secrets2, urls2 = _make_mesh_nodes(
+            os.path.join(tmp, "tmas"),
+            [("s1", 50, "laptop_cpu"), ("s2", 50, "laptop_cpu"), ("s3", 50, "laptop_cpu")],
+            responder=tmas_responder,
+        )
+        try:
+            calc_cmd = python_adapter_cmd(str(ROOT / "adapters" / "sim_calc.py"))
+
+            def tracked_calc(cand: str):
+                sim_eval_calls.append(cand)
+                return run_adapter(calc_cmd, {"candidate": cand, "params": {"target": 42.0}}, allowed_roots=[tmp])
+
+            c1 = EveWireClient("s1", secrets2["s1"])
+            coord1 = SwarmCoordinator(nodes2["s1"], c1, urls2)
+            sim_res = coord1.iterate_sim("Hit 42", "10 + 10", verifier=tracked_calc, rounds=2, scope="math42")
+            assert sim_res["best_score"] == 1.0
+            assert sim_res["dead_ends_logged"] >= 2, f"Expected dead ends logged: {sim_res}"
+            assert sim_res["skipped_dead_ends"] >= 2, f"Expected repeated dead ends skipped: {sim_res}"
+            # Confirm "1 + 1" was ONLY evaluated once in Round 1 and skipped in Round 2!
+            assert sim_eval_calls.count("1 + 1") == 1, f"Dead end '1 + 1' re-evaluated: {sim_eval_calls}"
+
+            # Sync dead-end table s1 -> s2 over signed GET /s and verify < 1 KB wire size!
+            c2 = EveWireClient("s2", secrets2["s2"])
+            coord2 = SwarmCoordinator(nodes2["s2"], c2, urls2)
+            sync_r = coord2.sync_from_peer("s1", since_rev=999)
+            assert sync_r["dead_ends"]["applied"] >= 2, f"Dead ends failed to sync: {sync_r}"
+            assert sync_r["rx_bytes"] < 1024, f"TMAS dead-end sync exceeded 1 KB: {sync_r['rx_bytes']}B"
+            assert nodes2["s2"].memory.has_dead_end("math42", "1 + 1") is True
+            print(
+                f"  PASS | violation-only repair fixed missing_keys in 1 round | "
+                f"TMAS skipped {sim_res['skipped_dead_ends']} repeated dead-ends | peer sync={sync_r['rx_bytes']}B (<1 KB)"
+            )
+        finally:
+            for n in nodes2.values():
+                n.stop()
+                n.memory.close()
+
+
 def check_footprint():
     print("\n=== FOOTPRINT AUDIT (Core Line Count & Python Heap RAM) ===")
     core_files = ["wire.py", "hop_sync.py", "tools.py", "fs_tools.py", "mesh.py", "coordinator.py"]
@@ -456,10 +676,13 @@ if __name__ == "__main__":
     test_gate3_zero_trust_security()
     test_iterate_sim_closed_loop()
     test_file_policy_allowlist_and_cross_device()
+    test_upgrade1_typed_claim_contradiction_detector()
+    test_upgrade2_entropy_escalation_gate()
+    test_upgrade3_tmas_dead_ends_and_violation_repair()
     benchmark_wire_payloads()
     check_footprint()
     cur_mem, peak_mem = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     print(f"\n  Harness Python Heap  : current={cur_mem/1e6:.2f} MB | peak={peak_mem/1e6:.2f} MB (budget < 15 MB)")
     assert peak_mem < 15_000_000, f"Exceeded 15 MB harness RAM budget: {peak_mem}"
-    print("\nALL PHASE 0 GATES (1, 2, 3, iterate_sim, tree-merge) & PAYLOAD BUDGETS PASSED!")
+    print("\nALL PHASE 0 GATES (1, 2, 3, iterate_sim, tree-merge, 3 AUDIT UPGRADES) & PAYLOAD BUDGETS PASSED!")

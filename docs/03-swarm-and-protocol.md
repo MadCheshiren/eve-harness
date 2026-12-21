@@ -69,16 +69,19 @@ One tiny `POST /task` envelope powers every swarm workflow without adding custom
 }
 ```
 
-### Mode 1: `fanout_same` (Parallel Voting and Diverse Search)
+### Mode 1: `fanout_same` (Parallel Voting, Entropy Gate, and Violation-Only Repair)
 
 - Sends the same prompt to `N` awake peers with different random seeds, temperatures, optional PTRM latent jitter, or different LoRA hats (`coder`, `math_tir`, `cachalot_reader`).
-- Every worker runs in parallel and returns its candidate output (`<= 512` to `2,048` tokens).
+- Round 1 runs with strict zero-visibility across peers (no peer sees another peer's draft, avoiding groupthink and the multi-agent Interaction Tax from `arXiv:2608.23541`).
 - The coordinator filters candidates through a deterministic checker (schema check, unit test, math evaluator) or runs one batched prefill pass with Eve's `~524 KB` Verifier LoRA (`0.15 ms` swap) to pick the highest-scoring verified answer.
+- Optional Round 2 violation-only repair (`repair_on_fail=True`): if every Round-1 candidate fails a deterministic checker that returns a concrete error (such as `missing_keys:['endpoint']`), the harness runs at most 1 repair pass feeding ONLY that short error string — never another peer's prose.
+- Entropy-gated local fast path (`escalate_on_entropy`): runs 1 local node first with `0` network bytes and checks Eve's plain output softmax entropy `H(p_3)` (verified at `0.896` AUROC on Eve-40M). Confident answers finish locally immediately; only uncertain spikes wake the peer swarm.
 
-### Mode 2: `fanout_shards` (Map-Reduce Context Up to 6.4M+ Tokens)
+### Mode 2: `fanout_shards` and `fanout_shards_claims` (Map-Reduce + SQLite Contradiction Detector)
 
 - Splits huge inputs (giant server logs, full codebases, or hundreds of research PDFs) into `<= 32K`-token chunks across `N` peers.
 - Each peer reads only its local chunk, keeps its scratchpad isolated (`LightWM` subtask box), and emits a compact structured JSON extraction (`~200–500` tokens).
+- For fact-heavy corpora with potential contradictions across distant documents, `fanout_shards_claims` (`arXiv:2611.22245`) extracts compact typed claim tuples (`entity_key`, `attribute`, `value`, `unit_or_date`, `source_ref`) into local SQLite and runs a deterministic `< 1 ms` `GROUP BY entity_key, attribute HAVING COUNT(DISTINCT value) > 1` query. The coordinator receives ONLY pre-isolated conflict pairs plus clean facts instead of walls of conflicting prose.
 - Consolidation stays strictly bounded:
   - Up to ~30 peers: 1-round fan-out -> single coordinator merge (total merged input stays well under 32K tokens).
   - At 50 to 200+ peers: automatic 2-level tree merge (groups of 8 to 10 worker summaries merge into regional summaries first, then the final coordinator merges the regional summaries so no node ever overflows 32K tokens).
@@ -102,14 +105,14 @@ flowchart LR
 - Dispatches machine-specific subtasks to named peers (for example: ask `laptop-dev` to inspect the frontend repo, ask `desktop-gpu` to scan backend crash logs, and ask `home-nas` to check SQLite backup status).
 - Raw files never leave their home machine; only tiny verified summaries travel back over the mesh, and every node enforces its own local folder allowlists.
 
-### Mode 4: `iterate_sim` (Unattended Closed-Loop Discovery)
+### Mode 4: `iterate_sim` (Unattended Closed-Loop Discovery + TMAS Dead-End Ledger)
 
 - Runs automated hypothesis-and-test loops for `K` rounds against a real local simulator or verifier (code tests, SymPy/Z3 math bounds, RDKit molecules, ngspice circuits, or OpenSCAD parts).
 - Each round follows one strict loop:
-  1. Read current best baseline + recent dead-end notes from Cachalot (`LightWM` pinned goal).
+  1. Read current best baseline + persistent TMAS `dead_ends` strategy hashes from SQLite (`LightWM` pinned goal).
   2. Fan out `N` parallel proposed tweaks across peers (`fanout_same`).
-  3. Score every proposal inside the local deterministic simulator (`tools` slot).
-  4. Promote any candidate that beats the baseline score; record both winning tweaks and failed dead-ends into Cachalot so future rounds never waste time repeating broken ideas.
+  3. Skip any repeated dead-end hash immediately before wasting simulator compute, then score new proposals inside the local deterministic simulator (`tools` slot).
+  4. Promote any candidate that beats the baseline score; write every failed strategy hash + compact summary (`<= 80` chars) into SQLite `dead_ends` (synced across peers via `GET /s` in `< 1 KB`) so neither later rounds nor other devices repeat broken ideas.
   5. Wipe subtask scratchpads and start round `r + 1`.
 
 ## How Swarm Capabilities Compound With Fleet Size

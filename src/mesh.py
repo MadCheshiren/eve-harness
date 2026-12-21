@@ -181,7 +181,11 @@ class EvePeerNode:
                         except ValueError:
                             since = 0
                     loras_out = [[name, bytes.fromhex(h)] for h, name in node.blobs.list_loras().items()]
-                    self._send_frame(200, {0: node.memory.export_compact_delta(since), 1: loras_out})
+                    sync_payload: dict[int, Any] = {0: node.memory.export_compact_delta(since), 1: loras_out}
+                    de_rows = node.memory.export_dead_ends_delta()
+                    if de_rows:
+                        sync_payload[2] = de_rows
+                    self._send_frame(200, sync_payload)
                 elif self.path.startswith("/b/"):
                     digest = self.path[3:]
                     try:
@@ -231,14 +235,30 @@ class EvePeerNode:
                         lora = req.get(4)
                         if lora:
                             node.engine.swap_lora(lora)
-                        cands = node.engine.generate(
-                            prompt=prompt_str,
-                            max_tokens=int(req.get(5, 64)),
-                            temperature=float(req.get(6, 0.0)),
-                            seed=int(req.get(7, 0)),
-                            n_samples=1,
-                        )
-                        res = {0: node.peer_id, 1: cands[0] if cands else ""}
+                        want_metrics = bool(req.get(10, 0))
+                        if want_metrics and hasattr(node.engine, "generate_with_metrics"):
+                            cands, metrics = node.engine.generate_with_metrics(
+                                prompt=prompt_str,
+                                max_tokens=int(req.get(5, 64)),
+                                temperature=float(req.get(6, 0.0)),
+                                seed=int(req.get(7, 0)),
+                                n_samples=1,
+                            )
+                            res = {
+                                0: node.peer_id,
+                                1: cands[0] if cands else "",
+                                2: round(float(metrics.get("mean_entropy", 0.0)), 4),
+                                3: round(float(metrics.get("max_entropy", 0.0)), 4),
+                            }
+                        else:
+                            cands = node.engine.generate(
+                                prompt=prompt_str,
+                                max_tokens=int(req.get(5, 64)),
+                                temperature=float(req.get(6, 0.0)),
+                                seed=int(req.get(7, 0)),
+                                n_samples=1,
+                            )
+                            res = {0: node.peer_id, 1: cands[0] if cands else ""}
                     self._send_frame(200, res)
                 elif self.path == "/p/o":
                     # Hop offer: inspect manifest and reply with ONLY missing blob hashes!
